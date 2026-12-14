@@ -188,6 +188,10 @@ func (h *Handler) buildNftablesNodePlan(nodeID int64, excludedForwardIDs ...int6
 			if fp.NodeID != nodeID {
 				continue
 			}
+			// The nftables renderer matches ports only. Never silently drop a saved binding.
+			if strings.TrimSpace(fp.InIP) != "" {
+				return runtimenft.NodePlan{}, nil, fmt.Errorf("转发 %s: nftables 节点不支持自定义监听IP", forward.Name)
+			}
 			target, err := runtimenft.ParseSingleTarget(forward.RemoteAddr)
 			if err != nil {
 				return runtimenft.NodePlan{}, nil, err

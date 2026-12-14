@@ -71,6 +71,7 @@ export interface ForwardApiItem {
   tunnelName?: string;
   tunnelTrafficRatio?: number;
   inIp?: string;
+  bindIp?: string;
   inPort?: number;
   remoteAddr?: string;
   inFlow?: number;

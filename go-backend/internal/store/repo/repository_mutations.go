@@ -904,24 +904,28 @@ func (r *Repository) replaceForwardPorts(forwardID int64, entries []struct {
 	})
 }
 
-func (r *Repository) UpdateForwardPortBindIP(forwardID, nodeID int64, port int, inIP string) error {
+// WithForwardPorts commits the port reservations and rule fields together.
+// Reserve ports first to keep the allocation lock ahead of the forward row lock.
+func (r *Repository) WithForwardPorts(id int64, entries []struct {
+	NodeID int64
+	Port   int
+	InIP   string
+}, sequential bool, update func(*Repository) error) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		tr := &Repository{db: tx, dbPath: r.dbPath}
+		if err := tr.ReplaceForwardPorts(id, entries, sequential); err != nil {
+			return err
+		}
+		return update(tr)
+	})
+}
+
+func (r *Repository) RollbackForwardFields(id, userID int64, userName, name string, tunnelID int64, remoteAddr, strategy string, status int, speedID interface{}, maxConn int, ipMaxConn int, ipSpeedID interface{}, proxyProtocol int, proxyProtocolReceive int, proxyProtocolSend int, now int64) error {
 	if r == nil || r.db == nil {
 		return errors.New("repository not initialized")
 	}
-	if forwardID <= 0 || nodeID <= 0 || port <= 0 {
-		return nil
-	}
-	return r.db.Model(&model.ForwardPort{}).
-		Where("forward_id = ? AND node_id = ? AND port = ?", forwardID, nodeID, port).
-		Update("in_ip", sql.NullString{String: inIP, Valid: strings.TrimSpace(inIP) != ""}).Error
-}
-
-func (r *Repository) RollbackForwardFields(id, userID int64, userName, name string, tunnelID int64, remoteAddr, strategy string, status int, speedID interface{}, maxConn int, ipMaxConn int, ipSpeedID interface{}, proxyProtocol int, proxyProtocolReceive int, proxyProtocolSend int, now int64) {
-	if r == nil || r.db == nil {
-		return
-	}
 	_, proxyProtocolSend = normalizeForwardProxyProtocol(proxyProtocol, proxyProtocolReceive, proxyProtocolSend)
-	_ = r.db.Model(&model.Forward{}).
+	return r.db.Model(&model.Forward{}).
 		Where("id = ?", id).
 		Updates(map[string]interface{}{
 			"user_id":                userID,

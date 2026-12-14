@@ -228,12 +228,12 @@ func (h *Handler) listUserTunnelIDsByUser(userID int64) ([]int64, error) {
 	return h.repo.ListUserTunnelIDsByUser(userID)
 }
 
-func (h *Handler) syncForwardServices(forward *forwardRecord, method string, allowFallbackAdd bool) error {
-	_, err := h.syncForwardServicesWithWarnings(forward, method, allowFallbackAdd)
+func (h *Handler) syncForwardServices(forward *forwardRecord, method string, allowBestEffort bool) error {
+	_, err := h.syncForwardServicesWithWarnings(forward, method, allowBestEffort)
 	return err
 }
 
-func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method string, allowFallbackAdd bool) ([]string, error) {
+func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method string, allowBestEffort bool) ([]string, error) {
 	if h == nil || forward == nil {
 		return nil, errors.New("invalid forward sync context")
 	}
@@ -309,6 +309,10 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 	}
 	connLimiterConfigs := buildConnLimiterConfigs(forward, userMaxConn)
 
+	// An explicit binding must be acknowledged by the node. UpdateService is
+	// an upsert and restores the old services on failure. Retrying as AddService
+	// can mistake those restored services for a successful update.
+	allowBestEffort = allowBestEffort && savedForwardBindIP(ports) == ""
 	for _, fp := range ports {
 		runtimeLimiters := forwardRuntimeLimiters{ConnLimiter: joinLimiterNames(connLimiterConfigs)}
 		trafficLimiterNames := make([]string, 0, 2)
@@ -316,7 +320,7 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 			totalLimiterName := strconv.FormatInt(*limiterID, 10)
 			if err := h.ensureLimiterOnNode(fp.NodeID, *limiterID, *speed); err != nil {
 				// If the limiter push fails because the node is offline, skip it with a warning
-				if isNodeOfflineOrTimeoutError(err) {
+				if allowBestEffort && isNodeOfflineOrTimeoutError(err) {
 					node, _ := h.getNodeRecord(fp.NodeID)
 					nodeName := fmt.Sprintf("%d", fp.NodeID)
 					if node != nil && strings.TrimSpace(node.Name) != "" {
@@ -333,7 +337,7 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 			ruleLimiterName := fmt.Sprintf("rule_traffic_limit_%d", forward.ID)
 			if err := h.ensureTrafficLimiterOnNode(fp.NodeID, ruleLimiterName, nil, ipSpeed); err != nil {
 				// If the limiter push fails because the node is offline, skip it with a warning
-				if isNodeOfflineOrTimeoutError(err) {
+				if allowBestEffort && isNodeOfflineOrTimeoutError(err) {
 					node, _ := h.getNodeRecord(fp.NodeID)
 					nodeName := fmt.Sprintf("%d", fp.NodeID)
 					if node != nil && strings.TrimSpace(node.Name) != "" {
@@ -359,8 +363,17 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 			return nil, err
 		}
 		services := buildForwardServiceConfigs(serviceBase, forward, tunnel, node, fp.Port, strings.TrimSpace(fp.InIP), runtimeLimiters)
-		_, err = h.sendNodeCommand(node.ID, method, services, true, false)
-		if err != nil && allowFallbackAdd && method == "UpdateService" {
+		_, err = h.sendNodeCommand(node.ID, method, services, allowBestEffort, false)
+		if err != nil && !allowBestEffort {
+			if ip := strings.TrimSpace(fp.InIP); ip != "" {
+				if isCannotAssignRequestedAddressError(err) {
+					return warnings, fmt.Errorf("节点 %s 无法绑定监听IP %s，请确认该地址已配置在节点网卡上: %w", node.Name, ip, err)
+				}
+				return warnings, fmt.Errorf("节点 %s 应用监听IP %s 失败: %w", node.Name, ip, err)
+			}
+			return warnings, fmt.Errorf("节点 %s 下发失败: %w", node.Name, err)
+		}
+		if err != nil && allowBestEffort && method == "UpdateService" {
 			if isNotFoundError(err) {
 				if delErr := h.deleteForwardServicesOnNode(forward, node.ID); delErr != nil && !isNotFoundError(delErr) {
 					return warnings, fmt.Errorf("节点 %s 清理旧服务失败: %w", node.Name, delErr)
@@ -370,13 +383,6 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 		}
 		if err != nil && strings.EqualFold(strings.TrimSpace(method), "UpdateService") && isAddressAlreadyInUseError(err) {
 			err = h.rebindForwardServiceOnSelfOccupiedPort(forward, node, fp.Port, services)
-		}
-		if err != nil && strings.EqualFold(strings.TrimSpace(method), "UpdateService") && isCannotAssignRequestedAddressError(err) {
-			var warning string
-			warning, err = h.fallbackForwardPortToDefaultBind(forward, tunnel, node, fp, serviceBase, runtimeLimiters)
-			if err == nil && warning != "" {
-				warnings = append(warnings, warning)
-			}
 		}
 		// When a node is offline, skip it with a warning instead of failing.
 		// This lets users modify forward rules even when some entry nodes are down.
@@ -392,40 +398,12 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 	// Keep paused forwards paused after UpdateService/AddService, since agent-side UpdateService
 	// always restarts services.
 	if forward.Status != 1 {
-		if err := h.controlForwardServices(forward, "PauseService", false); err != nil {
+		opts := forwardServiceControlOptions{tolerateOffline: allowBestEffort, allowSelfHeal: allowBestEffort}
+		if err := h.controlForwardServicesWithOptions(forward, "PauseService", opts); err != nil {
 			return warnings, err
 		}
 	}
 	return warnings, nil
-}
-
-func (h *Handler) fallbackForwardPortToDefaultBind(forward *forwardRecord, tunnel *tunnelRecord, node *nodeRecord, fp forwardPortRecord, serviceBase string, runtimeLimiters forwardRuntimeLimiters) (string, error) {
-	if h == nil || forward == nil || tunnel == nil || node == nil {
-		return "", errors.New("invalid bind fallback context")
-	}
-	if fp.Port <= 0 {
-		return "", errors.New("invalid forward port")
-	}
-	explicitBindIP := strings.TrimSpace(fp.InIP)
-	if explicitBindIP == "" {
-		return "", errors.New("default bind address cannot be assigned")
-	}
-
-	if err := h.deleteForwardServicesOnNode(forward, node.ID); err != nil {
-		return "", err
-	}
-
-	time.Sleep(150 * time.Millisecond)
-	defaultServices := buildForwardServiceConfigs(serviceBase, forward, tunnel, node, fp.Port, "", runtimeLimiters)
-	if _, err := h.sendNodeCommand(node.ID, "AddService", defaultServices, true, false); err != nil {
-		return "", err
-	}
-	if err := h.repo.UpdateForwardPortBindIP(forward.ID, node.ID, fp.Port, ""); err != nil {
-		return "", err
-	}
-
-	warning := fmt.Sprintf("节点 %s 监听IP %s 不在主机网卡地址中，已自动回退为默认监听IP", strings.TrimSpace(node.Name), explicitBindIP)
-	return warning, nil
 }
 
 func (h *Handler) rebindForwardServiceOnSelfOccupiedPort(forward *forwardRecord, node *nodeRecord, port int, services []map[string]interface{}) error {

@@ -113,6 +113,7 @@ interface Forward {
   tunnelName: string;
   tunnelTrafficRatio?: number;
   inIp: string;
+  bindIp: string;
   inPort: number;
   remoteAddr: string;
   interfaceName?: string;
@@ -575,6 +576,7 @@ const mapForwardApiItems = (items: ForwardApiItem[]): Forward[] => {
     tunnelName: forward.tunnelName || "",
     tunnelTrafficRatio: normalizeTunnelTrafficRatio(forward.tunnelTrafficRatio),
     inIp: forward.inIp || "",
+    bindIp: forward.bindIp || "",
     inPort: forward.inPort ?? 0,
     remoteAddr: forward.remoteAddr || "",
     strategy: typeof forward.strategy === "string" ? forward.strategy : "fifo",
@@ -1494,8 +1496,13 @@ export default function ForwardPage() {
       return [];
     }
 
-    return tunnelInIpOptionMap.get(form.tunnelId) || [];
-  }, [form.tunnelId, tunnelInIpOptionMap]);
+    const options = tunnelInIpOptionMap.get(form.tunnelId) || [];
+
+    // Keep a saved binding visible even if the node no longer advertises it.
+    return form.inIp && !options.includes(form.inIp)
+      ? [form.inIp, ...options]
+      : options;
+  }, [form.inIp, form.tunnelId, tunnelInIpOptionMap]);
 
   const isCurrentTunnelMultiEntrance = useMemo(() => {
     if (!form.tunnelId) {
@@ -2216,7 +2223,7 @@ export default function ForwardPage() {
       name: forward.name,
       tunnelId: forward.tunnelId,
       inPort: forward.inPort,
-      inIp: forward.inIp || "",
+      inIp: forward.bindIp,
       remoteAddr: forward.remoteAddr.split(",").join("\n"),
       interfaceName: forward.interfaceName || "",
       strategy: forward.strategy || "fifo",
@@ -2353,19 +2360,12 @@ export default function ForwardPage() {
   // 处理隧道选择变化
   const handleTunnelChange = (tunnelId: string) => {
     const nextTunnelId = parseInt(tunnelId);
-    const options = tunnelInIpOptionMap.get(nextTunnelId) || [];
 
-    setInIpTouched(false);
-
-    setForm((prev) => {
-      const tunnelChanged = prev.tunnelId !== nextTunnelId;
-
-      return {
-        ...prev,
-        tunnelId: nextTunnelId,
-        inIp: tunnelChanged ? "" : options.includes(prev.inIp) ? prev.inIp : "",
-      };
-    });
+    setForm((prev) => ({
+      ...prev,
+      tunnelId: nextTunnelId,
+      inIp: isEdit ? prev.inIp : "",
+    }));
   };
 
   // 提交表单
@@ -4984,13 +4984,13 @@ export default function ForwardPage() {
                   <Select
                     description={
                       isCurrentTunnelMultiEntrance
-                        ? "多入口隧道不支持自定义监听IP，使用各节点默认IP"
-                        : "从入口节点IP中选择，留空使用默认"
+                        ? "多入口隧道仅支持默认入口IP"
+                        : "选择指定地址或默认入口IP"
                     }
                     isDisabled={
                       !form.tunnelId ||
                       currentTunnelIpOptions.length === 0 ||
-                      isCurrentTunnelMultiEntrance
+                      (isCurrentTunnelMultiEntrance && !form.inIp)
                     }
                     label="监听IP"
                     placeholder={
@@ -5007,6 +5007,7 @@ export default function ForwardPage() {
                     onSelectionChange={(keys) => {
                       const selectedKey = Array.from(keys)[0] as string;
 
+                      if (!selectedKey) return;
                       setInIpTouched(true);
 
                       setForm((prev) => ({
@@ -5016,7 +5017,10 @@ export default function ForwardPage() {
                     }}
                   >
                     <SelectItem key="__default__">默认入口IP</SelectItem>
-                    {currentTunnelIpOptions.map((ip) => (
+                    {(isCurrentTunnelMultiEntrance
+                      ? [form.inIp].filter(Boolean)
+                      : currentTunnelIpOptions
+                    ).map((ip) => (
                       <SelectItem key={ip}>{ip}</SelectItem>
                     ))}
                   </Select>

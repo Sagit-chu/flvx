@@ -145,6 +145,34 @@ func TestSyncForwardServicesWithWarningsUsesNftablesRuntime(t *testing.T) {
 	}
 }
 
+func TestNftablesRejectsExplicitForwardBind(t *testing.T) {
+	fixture := setupNftablesHandler(t)
+	h := fixture.handler
+	manager := &fakeNftablesManager{}
+	h.nftablesManager = manager
+	seedNftablesSSHConfig(t, h, fixture.nodeID)
+	tunnelID := seedTunnelForNftables(t, h, "nft-bind", fixture.nodeID)
+	forward := seedForwardForNftables(t, h, tunnelID, fixture.nodeID, "203.0.113.9:8080")
+
+	req := newAuthenticatedJSONRequest(t, map[string]interface{}{"id": forward.ID, "inIp": "192.0.2.1"})
+	res := httptest.NewRecorder()
+	h.forwardUpdate(res, req)
+	if !strings.Contains(res.Body.String(), "不支持自定义监听IP") || manager.reconcileCount() != 0 {
+		t.Fatalf("expected rejection before reconcile: %s", res.Body.String())
+	}
+	ports, err := h.listForwardPorts(forward.ID)
+	if err != nil || len(ports) != 1 || ports[0].InIP != "" {
+		t.Fatalf("unexpected ports after rejection: %v, %v", ports, err)
+	}
+	// Previously saved bindings must not be ignored by a later node sync.
+	if err := h.repo.ReplaceForwardPorts(forward.ID, forwardPortEntries([]int64{fixture.nodeID}, ports[0].Port, "192.0.2.1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.syncNftablesNode(fixture.nodeID); err == nil || !strings.Contains(err.Error(), "监听IP") || manager.reconcileCount() != 0 {
+		t.Fatalf("expected rejection before reconcile, got %v", err)
+	}
+}
+
 func TestNodeNftablesTestEndpointRunsCapabilityCheck(t *testing.T) {
 	fixture := setupNftablesHandler(t)
 	seedNftablesSSHConfig(t, fixture.handler, fixture.nodeID)
